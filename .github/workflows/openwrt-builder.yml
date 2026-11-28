@@ -4,9 +4,8 @@
 # File: .github/workflows/openwrt-builder.yml
 # Description: Build OpenWrt using GitHub Actions
 #
-# 本项目改造(2026-10-31,基于 P3TERX Actions-OpenWrt 模板):
-# 公开编译仓库,checkout 私有源码仓库构建 TL-7DR7230 v2 固件;
-# 版本号经 workflow 输入注入,Release 全部保留,构建日志单独归档。
+# 本仓库的用途: 公开编译仓库, 检出私有源码仓库并构建 TL-7DR7230 v2 固件;
+# 版本号由 workflow 输入注入, Release 全部保留, 构建日志单独归档.
 #
 # Copyright (c) 2019-2024 P3TERX <https://p3terx.com>
 #
@@ -36,11 +35,11 @@ on:
         default: ''
 
 env:
-  # 私有源码仓库坐标
+  # 私有源码仓库地址
   SOURCE_REPO: xuruizhe891/immortalwrt-mt798x-6.6-private
   SOURCE_REPO_REF: main
   FEEDS_CONF: feeds.conf.default
-  # 构建配置来源: 私有源码仓库内的设备构建配置(拷为 .config 后 make defconfig)
+  # 构建配置来源: 私有源码仓库内的设备构建配置, 先复制为 .config 再执行 make defconfig
   CONFIG_FILE: configs/tl-7dr7230-v2.config
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
@@ -49,14 +48,21 @@ env:
   UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
   # 发版说明(代码变更清单)的正文路径: 生成在 /workdir, 复制进固件目录时按版本号命名,
-  # 因此同时成为 Release 资产、firmware artifact 的成员、firmware-bundle 的成员与 Release 正文.
-  # 不向私有源码仓库回写提交, 不产生任何提交.
+  # 因此同时成为 Release 资产, firmware artifact 的成员, firmware-bundle 的成员与 Release 正文.
+  # 本工作流不向私有源码仓库回写提交.
   RELEASE_NOTES: /workdir/release-notes.md
-  # 归档包里发版说明的文件名前缀, 实际文件名由版本号拼出, 便于一眼看出是哪一版
+  # 归档包里发版说明的文件名前缀, 实际文件名由版本号拼接
   RELEASE_NOTES_PREFIX: release-notes-
 
 permissions:
   contents: write
+
+# 同一分支同一时刻只跑一轮, 不同分支允许并行. 分支名优先取 workflow_dispatch 的 ref 输入;
+# repository_dispatch 触发时该输入不存在, 改取 client_payload 的 ref; 两者都没有时归入同一组.
+# 不取消进行中的运行: 一轮编译约 40 分钟以上, 被新一轮取消等于整轮作废.
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref || github.event.client_payload.ref || 'default' }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -96,20 +102,8 @@ jobs:
         path: openwrt
         persist-credentials: false
 
-    - name: Restore build cache
-      uses: actions/cache@v4
-      with:
-        path: |
-          openwrt/dl
-          openwrt/staging_dir
-          openwrt/build_dir
-        key: openwrt-build-${{ github.run_number }}
-        restore-keys: |
-          openwrt-build-
-
-    - name: Record disk space
-      run: df -hT
-
+    # 本步骤必须排在 Restore build cache 之前: 缓存 key 用 SOURCE_SHORT, 该值在这里写入 GITHUB_ENV.
+    # 本步骤只读 openwrt 的 git 元数据, 不依赖后续任何步骤, 因此可以前移.
     - name: Record source commit
       env:
         INPUT_REF: ${{ inputs.ref || github.event.client_payload.ref || env.SOURCE_REPO_REF }}
@@ -118,7 +112,8 @@ jobs:
       run: |
         echo "SOURCE_COMMIT=$(git -C openwrt rev-parse HEAD)" >> $GITHUB_ENV
         echo "SOURCE_SHORT=$(git -C openwrt rev-parse --short HEAD)" >> $GITHUB_ENV
-        # 运行显示名: 优先用 label 输入; 其次用 version; 都没有时留空, run-name 已回退到 run 序号
+        echo "SOURCE_REF=${INPUT_REF}" >> $GITHUB_ENV
+        # 运行显示名: 优先用 label; 其次用 version; 都没有时留空, run-name 已回退为 run 序号
         if [ -n "${INPUT_LABEL}" ]; then
           echo "RUN_LABEL=${INPUT_LABEL}" >> $GITHUB_ENV
         elif [ -n "${INPUT_VERSION}" ]; then
@@ -127,6 +122,153 @@ jobs:
           echo "RUN_LABEL=" >> $GITHUB_ENV
         fi
         echo "检出版本: commit=$SOURCE_SHORT ref=${INPUT_REF} label=${INPUT_LABEL:-${INPUT_VERSION:-无}}"
+
+    # 生成相对上一次打包的逐文件增删清单. 目的是不受 GitHub compare 接口 files 字段
+    # 300 条上限的限制, 并把清单随固件包一起分发, 使这份记录不依赖接口长期可用.
+    # 本步骤只产出这份清单文件, 失败不阻塞编译: 生成失败时文件里留一行失败原因, 后续打包步骤照常带上该文件.
+    # 全程只读取两个仓库, 不向任何仓库写入提交.
+    - name: Generate full change list
+      continue-on-error: true
+      env:
+        INPUT_VERSION: ${{ inputs.version || github.event.client_payload.version || '' }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        SOURCE_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+      run: |
+        set +e
+        OUT=/workdir/changes-full.txt
+        CUR="${SOURCE_COMMIT}"
+        CUR10="${CUR:0:10}"
+        VER="${INPUT_VERSION:-$SOURCE_SHORT}"
+        : > "$OUT"
+
+        # 取上一次打包的基准. 判据与 Generate release notes 相同: 非草稿, 有发布时间,
+        # tagName 不等于本轮版本号, 按发布时间取最近一条. 两份产物用同一判据, 指向同一基准.
+        # 版本号来自 workflow 输入, 不能直接拼进 jq 表达式, 所以先落成文件再交给 python 读,
+        # 避免输入内容被当成表达式的一部分执行.
+        BASE_TAG=""
+        BASE_SHA=""
+        BASE_AT=""
+        TMPD=/workdir/prev-release-for-changes
+        mkdir -p "$TMPD"
+        cat > /workdir/pick-prev-release.py <<'PY'
+        import json
+        import sys
+
+        cur, path = sys.argv[1], sys.argv[2]
+        with open(path, encoding="utf-8") as fp:
+            releases = json.load(fp)
+        candidates = [
+            r for r in releases
+            if not r.get("isDraft") and r.get("publishedAt") and r.get("tagName") != cur
+        ]
+        candidates.sort(key=lambda r: r.get("publishedAt") or "", reverse=True)
+        print(candidates[0]["tagName"] if candidates else "")
+        PY
+        gh release list --repo "$GITHUB_REPOSITORY" --limit 50 \
+          --json tagName,isDraft,publishedAt > "$TMPD/releases.json" 2>/dev/null
+        BASE_TAG=$(python3 /workdir/pick-prev-release.py "$VER" "$TMPD/releases.json" 2>/dev/null)
+        if [ -n "$BASE_TAG" ]; then
+          gh release download "$BASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern version.txt --dir "$TMPD" --clobber >/dev/null 2>&1
+          if [ -f "$TMPD/version.txt" ]; then
+            BASE_SHA=$(sed -n 's/^commit:[[:space:]]*//p' "$TMPD/version.txt" | sed -n '1p')
+            BASE_AT=$(sed -n 's/^built_at:[[:space:]]*//p' "$TMPD/version.txt" | sed -n '1p')
+          fi
+        fi
+
+        # 把基准提交拉到本地. 检出默认 fetch-depth 为 1, 本地只有当前一个提交.
+        # 凭证经 http.extraheader 传递, 且用 --config-env 从环境变量读入: 直接写 -c key=value 会把
+        # token 明文放进进程参数, 而本仓库的 Actions 日志是公开的. 该配置只作用于 github.com.
+        # 浅拉单个提交得到的是人为的根, 与当前提交之间没有连通的历史, 因此还要按需加深.
+        export GIT_AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)"
+        GITHUB_HTTP="--config-env=http.https://github.com/.extraheader=GIT_AUTH_HEADER"
+        HAVE_BASE=0
+        if [ -n "$BASE_SHA" ]; then
+          if git -C openwrt cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            HAVE_BASE=1
+          elif git -C openwrt $GITHUB_HTTP fetch --depth=1 origin "$BASE_SHA" >/dev/null 2>&1; then
+            HAVE_BASE=1
+          fi
+        fi
+
+        # 祖先判断. 浅克隆有两种失败形态: 基准对象可能尚未拉到, 或已拉到但作为人为的根与当前提交
+        # 之间没有连通的历史. 后一种形态下 merge-base 返回非零, 此时按 compare 接口的 ahead_by
+        # 加深到基准到当前的提交数加 50, 让当前分支的历史在本地延伸过基准, 再判一次.
+        ANCESTOR=0
+        if [ "$HAVE_BASE" = "1" ]; then
+          if git -C openwrt merge-base --is-ancestor "$BASE_SHA" "$CUR" 2>/dev/null; then
+            ANCESTOR=1
+          else
+            AHEAD=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/${SOURCE_REPO}/compare/${BASE_SHA}...${CUR}" --jq '.ahead_by' 2>/dev/null)
+            if [ -z "$AHEAD" ]; then AHEAD=200; fi
+            git -C openwrt $GITHUB_HTTP fetch --depth=$((AHEAD + 50)) origin "$SOURCE_REF" >/dev/null 2>&1 \
+              || git -C openwrt $GITHUB_HTTP fetch --depth=$((AHEAD + 50)) origin "$CUR" >/dev/null 2>&1
+            if git -C openwrt merge-base --is-ancestor "$BASE_SHA" "$CUR" 2>/dev/null; then
+              ANCESTOR=1
+            fi
+          fi
+        fi
+
+        {
+          echo "# 全量变动清单(相对上一次打包)"
+          echo ""
+          echo "上次基准: ${BASE_TAG:-(未找到)} / ${BASE_SHA:0:10} / ${BASE_AT:-未知}"
+          echo "本次: ${VER} / ${CUR10}"
+          echo ""
+        } >> "$OUT"
+
+        if [ "$HAVE_BASE" = "1" ]; then
+          echo "生成方式: git diff --numstat(无条数上限)与 git diff --stat" >> "$OUT"
+          echo "" >> "$OUT"
+          echo "## 汇总" >> "$OUT"
+          git -C openwrt diff --stat "$BASE_SHA" "$CUR" >> "$OUT" 2>/dev/null
+          echo "" >> "$OUT"
+          echo "## 逐文件(新增行数<TAB>删除行数<TAB>路径; 二进制文件的行数显示为 -)" >> "$OUT"
+          git -C openwrt diff --numstat "$BASE_SHA" "$CUR" >> "$OUT" 2>/dev/null
+          echo "" >> "$OUT"
+          if [ "$ANCESTOR" = "1" ]; then
+            echo "## 逐笔提交(基准在当前祖先链上, 逐笔列出各自的增删)" >> "$OUT"
+            git -C openwrt log --numstat --format='=== %h %ad %s' --date=format:'%Y-%m-%d %H:%M:%S' "${BASE_SHA}..${CUR}" >> "$OUT" 2>/dev/null
+          else
+            echo "## 逐笔提交" >> "$OUT"
+            echo "基准与当前之间的祖先关系在本地无法确认(浅克隆深度不足或历史被改写), 本节略去." >> "$OUT"
+            echo "上一节是两次打包之间的净变化, 该数据不受本节略去的影响." >> "$OUT"
+          fi
+        else
+          # 备用路径: 基准提交已被强制推送覆盖, 本地拉不到时, 改取接口的 files 字段.
+          echo "生成方式: GitHub compare 接口的 files 字段(该字段上限 300 条, 可能不完整)" >> "$OUT"
+          echo "" >> "$OUT"
+          if [ -n "$BASE_SHA" ]; then
+            GH_TOKEN="$SOURCE_TOKEN" gh api "repos/${SOURCE_REPO}/compare/${BASE_SHA}...${CUR}" \
+              --jq '.files[] | "\(.additions)\t\(.deletions)\t\(.filename)"' >> "$OUT" 2>/dev/null
+            if [ $? -ne 0 ]; then
+              echo "接口调用失败, 本文件无逐文件数据." >> "$OUT"
+            fi
+          elif [ -n "$BASE_TAG" ]; then
+            echo "上一次打包的 Release ${BASE_TAG} 的 version.txt 里没有 commit 行, 无法比对." >> "$OUT"
+          else
+            echo "未找到上一次打包的 Release, 无法比对." >> "$OUT"
+          fi
+        fi
+        echo "" >> "$OUT"
+        echo "生成时刻: $(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$OUT"
+        wc -l "$OUT"
+
+    # 缓存 key 用源码提交短号: run_number 每轮都不同, 用它做 key 时精确命中不可能发生,
+    # 每轮都退化为前缀匹配, 恢复到的缓存可能与当前代码状态不同.
+    - name: Restore build cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          openwrt/dl
+          openwrt/staging_dir
+          openwrt/build_dir
+        key: openwrt-build-${{ env.SOURCE_SHORT }}
+        restore-keys: |
+          openwrt-build-${{ env.SOURCE_SHORT }}-
+          openwrt-build-
+
+    - name: Record disk space
+      run: df -hT
 
     - name: Load custom feeds
       run: |
@@ -140,10 +282,11 @@ jobs:
 
     - name: Verify feeds lock
       run: |
-        # 声明一致性校验:feeds.conf.default 声明的固定 commit 必须与实际拉到的一致
-        #   (^commit 形式可重复校验;不符即配置或拉取事故,直接失败)
-        # 无固定声明时(历史基线的固定提交,早于 ECR-v10.0-034 的 feeds 固定)打印警告并跳过该 feed,不计失败;
-        #   有声明时维持严格比对
+        # 声明与实际的一致性校验: feeds.conf.default 声明的固定 commit 必须与实际拉到的相同.
+        # 声明形如 ^commit 时可重复校验; 不符属配置或拉取事故, 直接失败.
+        # 无固定声明时打印警告并跳过该 feed, 不计失败; 有声明时维持严格比对.
+        # 无声明形态出现在 feeds 源尚未固定到具体提交的历史基线上, 该形态此前误拦过按历史提交
+        # 重编的轮次, 因此改为警告放行, 保留警告行以便审计.
         fail=0
         for feed in packages luci routing telephony; do
           lock=$(grep "^src-git $feed " openwrt/feeds.conf.default | sed -n 's/.*\^\([0-9a-f]\{40\}\)$/\1/p')
@@ -188,11 +331,14 @@ jobs:
       run: |
         cd openwrt
         set -o pipefail
-        # -k: 单个目标失败后继续编译其余目标, 一轮 build.log 列出全部编译错误(按包内 M= 顺序,
-        # 前序 M= 失败仍会中止后序 M=, 但同一 M= 内失败点之后的全部编译单元会继续);
-        # make 有失败时整体仍以非零退出, pipefail 与 status=success 判定链不变。
+        # -k: 单个目标失败后继续编译其余目标, 一轮 build.log 列出全部编译错误(按包内各 M= 入口的顺序,
+        # 前序 M= 入口失败仍会中止后序入口, 但同一入口内失败点之后的编译单元会继续);
+        # 整体仍有失败时 make 以非零退出, 退出码经 pipefail 传到本步骤, 本步骤直接失败.
         echo -e "parallel compile (make -j8 V=s -k)"
         make -j8 V=s -k 2>&1 | tee /workdir/build.log
+        # 本步骤开头已设 pipefail, make 非零退出时执行不到这一行; 而步骤失败后它的 outputs 不会被
+        # 后续步骤读到, 所以 if: steps.compile.outputs.status == 'success' 实际依据的是本步骤成功这一事实,
+        # 这一行只是显式的标记. 保留它是因为多个后续步骤的判定条件已写成这个形态, 删除要连带改多处条件.
         echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
@@ -206,7 +352,11 @@ jobs:
       if: failure()
       continue-on-error: true
       run: |
-        grep -n -E "fatal error|undefined reference|Error [0-9]|Hunk.*FAILED|No rule to make target|error:" /workdir/build.log > /workdir/build-errors.txt || true
+        # 匹配的六类失败形态: 编译器与预处理阶段(error: , fatal error, cc1: error), 链接阶段
+        # (undefined reference, collect2: error), modpost 阶段(ERROR: modpost, undefined!,
+        # GPL-incompatible), 补丁阶段(Hunk FAILED, No rule to make target), make 汇总(Error 后接任意位数).
+        # 不含 ld: 与 ***: 前者会把大量 ld: warning 一起匹配进来, 后者是 make 的汇总行, 已被 Error [0-9]+ 覆盖.
+        grep -n -E "fatal error|undefined reference|Error [0-9]+|Hunk.*FAILED|No rule to make target|error:|ERROR: modpost|undefined!|GPL-incompatible|collect2: error|cc1: error" /workdir/build.log > /workdir/build-errors.txt || true
         wc -l /workdir/build-errors.txt
 
     - name: Collect symbol closure evidence
@@ -333,15 +483,15 @@ jobs:
           printf '%s: %s 行, %s 字节\n' "$f" "$(wc -l < "$OUT/$f" 2>/dev/null || echo 0)" "$(stat -c %s "$OUT/$f" 2>/dev/null || echo 0)"
         done
 
-        # 8) wlan_hwifi 编译入口合并检查(ECR-v10-046 的验证判据)
+        # 8) wlan_hwifi 编译入口合并检查
         #    判据一: build_dir 下只应有 mt_wifi7 一个包构建目录, 不应再有 mt_hwifi 目录
         #    判据二: mt_wifi7 的构建树里两个 Kbuild 入口都应有产物
         #            (mt_wifi_ap/mt_wifi.ko 与 wlan_hwifi 下的 mtk_hwifi.ko / mtk_pci.ko 等)
         #    判据三: symvers/mt_wifi7.symvers 的导出条数应不少于两个入口目录 Module.symvers 的去重并集条数
         #    判据四: build.log 里不应出现 undefined! 与 GPL-incompatible
-        #    全部为容错统计, 结论写在文件里的 PASS 或 FAIL 行, 不阻塞上传.
+        #    统计全部容错, 结论写在文件里的 PASS 或 FAIL 行, 不阻塞上传.
         {
-          echo "# wlan_hwifi 编译入口合并检查(ECR-v10-046)"
+          echo "# wlan_hwifi 编译入口合并检查"
           echo "# 判据: 单包单构建目录, 两个 Kbuild 入口均有产物, symvers 收集完整, modpost 无故障"
           echo
 
@@ -441,13 +591,14 @@ jobs:
         {
           echo "version: ${BUILD_VERSION_FINAL}"
           echo "commit: ${SOURCE_COMMIT}"
+          echo "ref: ${SOURCE_REF}"
           echo "run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           echo "--- 补丁应用统计(build.log) ---"
-          # 统计方式说明(patch 的实际打印行为,非推测):
-          # 1) 每个补丁应用时打印 "Applying <路径> using <类型>:"，因此 patch_start 只匹配行首 Applying.
-          # 2) patch 只在 hunk 有偏移或模糊匹配时才打印 "Hunk #N succeeded at ..."; 无偏移的 hunk 不打印任何成功行.
-          #    因此下面 hunk_* 三项统计的是"带偏移或模糊的成功 hunk", 不是全部成功 hunk; 全部成功数无法从日志精确计数.
-          # 3) 失败与反向只认行首形态, 避免补丁文件名里含 FAILED 字样造成的误统计(历史轮次曾因此把 0 报成 4).
+          # 统计方式的依据是 patch 的实际打印行为:
+          # 1) 每个补丁应用时打印 "Applying <路径> using <类型>:", 所以 patch_start 只匹配行首 Applying.
+          # 2) patch 只在 hunk 有偏移或模糊匹配时才打印 "Hunk #N succeeded at ...", 无偏移的 hunk 不打印成功行.
+          #    因此 hunk_* 三项统计的是带偏移或模糊匹配的成功 hunk, 不是全部成功 hunk.
+          # 3) 失败与反向只认行首形态, 避免补丁文件名里含 FAILED 字样造成误统计.
           echo "patch_start: $(grep -c '^Applying ' "$LOG" || true)"
           echo "hunk_offset_or_fuzz_succeeded: $(grep -cE '^Hunk #[0-9]+ succeeded at' "$LOG" || true)"
           echo "hunk_offset: $(grep -cE '^Hunk #[0-9]+ succeeded at .*\(offset ' "$LOG" || true)"
@@ -457,13 +608,14 @@ jobs:
           echo "--- 构建产物体积 ---"
         } > "$INFO"
         find openwrt/bin/targets -type f \( -name '*.itb' -o -name '*.bin' -o -name '*.fip' \) -exec du -h {} \; >> "$INFO" 2>/dev/null || true
-        # 上游待审:固定 commit 与对应分支头比对,按 feed 分组输出 ahead 与涉及包目录
-        #   (ahead 时才列出;compare API 的 files 列表上限 300 条,全量以 total_commits 为准)
+        # 上游待审: 固定 commit 与对应分支头比对, 按 feed 分组输出 ahead 与涉及包的目录.
+        # ahead 时才列出目录; compare 接口的 files 列表上限为 300 条, 全量以 total_commits 为准.
         {
-          echo "--- 上游待审(固定 commit 与分支头比对,按 feed 分组) ---"
+          echo "--- 上游待审(固定 commit 与分支头比对, 按 feed 分组) ---"
           python3 - <<'PYEOF'
         import json, subprocess, re
-        # feed 源坐标:feeds.conf.default 固定为 ^commit 后,对照分支信息在本表维护(改 feed 源或分支时同步此表)
+        # feed 源坐标: feeds.conf.default 固定为 ^commit 之后, 各 feed 对应的仓库与分支在本表维护,
+        # 改动 feed 源或分支时同步修改此表.
         FEEDS = {
             "packages": ("immortalwrt/packages", "openwrt-24.10"),
             "luci": ("immortalwrt/luci", "openwrt-24.10"),
@@ -543,11 +695,11 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
       run: |
-        # 发版说明只回答一个问题: 这次固件相对上次打包动了哪些代码.
+        # 发版说明只回答一个问题: 这次固件相对上次打包改了哪些代码.
         # 上次打包的代码状态取自那个 Release 的 version.txt 里的 commit 字段, 不按分支名或分支头推测,
-        # 因此"上次打包"一定是一次真正出过固件的轮次. 领先与落后用 compare 接口计算,
-        # 落后这一侧覆盖 reset 场景: 强制推送覆盖掉、这版固件里已经不存在的提交单独列出.
-        # 构建证据(modpost 命中数、symvers 行数、ko 字节数)留在 build-logs artifact 与 build-info.txt, 不进这里.
+        # 因此上次打包一定是一次真正产出过固件的轮次. 领先与落后用 compare 接口计算,
+        # 落后这一侧覆盖 reset 场景: 被强制推送覆盖掉, 这版固件里已经不存在的提交单独列出.
+        # 构建证据(modpost 命中数, symvers 行数, ko 字节数)留在 build-logs artifact 与 build-info.txt, 不写进说明.
         echo "release_tag=${BUILD_VERSION_FINAL}" >> $GITHUB_OUTPUT
         python3 - <<'PYEOF'
         import json, os, subprocess
@@ -809,19 +961,42 @@ jobs:
         BUILD_TIME_ISO: ${{ steps.notes.outputs.build_time_iso }}
       run: |
         cd openwrt/bin/targets/*/*
-        # 0. 发版说明按版本号命名后写进固件目录: 于是它同时是 Release 资产、firmware artifact 的成员与归档包成员
+        # 产物校验放在本步骤最前面: 缺必需产物时先把本步骤判为失败并退出,
+        # 后面几十分钟的编译现场分卷打包与归档打包都不再执行; 两个上传步骤以本步骤的
+        # status 为条件, 本步骤不写 success 时它们按 skipped 结束, 不会上传不完整的产物.
+        # 主要判据是双 itb 都存在: 上传类步骤在编译失败后仍会继续跑, 只凭 Release 页面显示成功
+        # 无法区分编译成功与失败的轮次.
+        missing=""
+        for f in *.squashfs-sysupgrade.itb *.initramfs-recovery.itb; do
+          [ -e "$f" ] || missing="$missing $f"
+        done
+        if [ -n "$missing" ]; then
+          echo "缺少必需产物:$missing"
+          echo "status=failure" >> $GITHUB_OUTPUT
+          exit 1
+        fi
+        # 校验和只输出不匹配项, 不判失败: sha256sums 里的路径写法随 OpenWrt 版本变化,
+        # 路径与实际文件位置不符时整份校验都会报不匹配, 把它当作判据会误判一轮正常构建为失败.
+        if [ -e sha256sums ]; then
+          sha256sum -c sha256sums 2>&1 | grep -v ': OK$' || true
+        fi
+
+        # 0. 发版说明与全量变动清单按原名或版本号命名后写进固件目录: 于是它们同时成为
+        #    Release 资产, firmware artifact 的成员与归档包成员.
         cp "${RELEASE_NOTES}" "${RELEASE_NOTES_PREFIX}${BUILD_VERSION_FINAL}.md" 2>/dev/null || true
+        cp /workdir/changes-full.txt . 2>/dev/null || true
         if [ -d packages ]; then
           tar -cf - packages | zstd -T0 -o packages.tar.zst
           rm -rf packages
         fi
-        # 1. 归档本设备专属独立 DTB (TL-7DR7230 v2 专属,供 DTS 反编译核对;避免使用 *.dtb 通配符误拷入 50+ 无关移动芯片 dtb)
+        # 1. 归档本设备专属独立 DTB: 供 DTS 反编译核对. 不用 *.dtb 通配符,
+        #    因为构建目录里同时存在大量与本设备无关的移动芯片 dtb.
         cp "$GITHUB_WORKSPACE"/openwrt/build_dir/target-*/linux-*/image-mt7988d-tplink-tl-7dr7230-v2.dtb ./mt7988d-tplink-tl-7dr7230-v2.dtb 2>/dev/null || true
 
-        # 2. 分卷打包编译现场 (build_dir 的目标架构目录 + host 侧目录 + staging_dir 全部顶层目录,
-        #    合成为一个 tar 流再按 1500M 切片, 一个卷序列对应一次完整还原)
-        #    单卷 1500M(1.5GB) 是为了避开 GitHub Release 单文件 2048M(2GB) 上限;
-        #    管道直出压缩与切片, 不落中间未压缩副本.
+        # 2. 分卷打包编译现场: build_dir 的目标架构目录, host 侧目录与 staging_dir 全部顶层目录
+        #    合成一个 tar 流再按单卷 1500M 切片, 一个卷序列对应一次完整还原.
+        #    单卷取 1500M 是为避开 GitHub Release 单文件 2048M 的上限;
+        #    压缩与切片直接从管道输出, 磁盘上不留未压缩的中间副本.
         echo "--- 开始分卷打包编译现场 ---"
         SRCS=""
         for d in target-aarch64_generic+cortex-a73_musl host hostpkg; do
@@ -843,23 +1018,24 @@ jobs:
           echo "编译现场目录一个都不存在, 跳过"
         fi
 
-        # 3. 先把 build-info.txt 与 version.txt 落齐, 再打包归档;
-        #    否则这两个文件生成在归档之后, firmware-bundle.tar.zst 里会缺件.
+        # 3. 先把 build-info.txt 与 version.txt 写齐, 再打包归档;
+        #    这两个文件若在归档之后才生成, firmware-bundle.tar.zst 里就没有它们.
         cp /workdir/build-info.txt . 2>/dev/null || true
         {
           echo "version: ${BUILD_VERSION_FINAL}"
           echo "commit: ${SOURCE_COMMIT}"
+          echo "ref: ${SOURCE_REF}"
           echo "built_at: ${BUILD_TIME_ISO:-$(date +%FT%T%z)}"
           echo "run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         } > version.txt
 
-        # 4. 刷机固件、引导三段、设备树、包清单与校验和、包内容、构建统计与发版说明打成一个归档,
-        #    一次下载齐, 不用逐个点; itb 等单文件仍在 Release 里单独保留, 刷机不需要解包.
-        #    build.log 不进这个包(它在 build-logs artifact 里, 体积大且与刷机无关).
+        # 4. 刷机固件, 引导三段, 设备树, 包清单与校验和, 包内容, 构建统计, 发版说明与全量变动清单
+        #    打成一个归档, 一次下载齐全; itb 等单文件仍在 Release 里单独保留, 刷机不需要解包.
+        #    build.log 不进这个包: 它在 build-logs artifact 里, 体积大且与刷机无关.
         echo "--- 开始打包固件与发版说明归档 ---"
         BUNDLE="firmware-bundle.tar.zst"
         BUNDLE_SRCS=""
-        for f in *.itb *.fip *.bin *.dtb *.manifest sha256sums profiles.json packages.tar.zst build-info.txt version.txt "${RELEASE_NOTES_PREFIX}"*.md; do
+        for f in *.itb *.fip *.bin *.dtb *.manifest sha256sums profiles.json packages.tar.zst build-info.txt version.txt changes-full.txt "${RELEASE_NOTES_PREFIX}"*.md; do
           [ -e "$f" ] && BUNDLE_SRCS="$BUNDLE_SRCS $f"
         done
         if [ -n "$BUNDLE_SRCS" ]; then
@@ -888,4 +1064,4 @@ jobs:
         tag_name: ${{ steps.notes.outputs.release_tag }}
         body_path: ${{ env.RELEASE_NOTES }}
         files: ${{ env.FIRMWARE }}/*
-    # 运行记录与 Release 不主动清理(用户已决定: Release 全部保留;运行记录由平台 90 天保留期自然过期)
+    # 运行记录与 Release 都不做主动清理: Release 全部保留, 运行记录由平台 90 天保留期自然过期.
