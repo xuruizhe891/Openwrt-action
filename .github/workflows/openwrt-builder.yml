@@ -255,8 +255,13 @@ jobs:
 
     # 缓存 key 用源码提交短号: run_number 每轮都不同, 用它做 key 时精确命中不可能发生,
     # 每轮都退化为前缀匹配, 恢复到的缓存可能与当前代码状态不同.
+    # 恢复与保存拆成两步: 动作库自带的保存发生在 job 收尾, 而 job 被判定为失败后收尾的后置步骤
+    # 按 post-if 的 success() 条件跳过, 于是编译成功而后续步骤失败时这一轮的编译现场不会被保存.
+    # 显式保存的条件取编译成功, 使发布链失败不影响缓存; 编译失败的轮次不保存, 避免把未完成的
+    # stamp 与编译到一半的目标文件带进下一轮的增量判断.
     - name: Restore build cache
-      uses: actions/cache@v4
+      id: cache
+      uses: actions/cache/restore@v4
       with:
         path: |
           openwrt/dl
@@ -347,6 +352,21 @@ jobs:
     - name: Check space usage
       if: (!cancelled())
       run: df -hT
+
+    # 编译成功后立即保存缓存, 不等到发布链结束: 保存动作体积大, 若排在多个上传步骤之后,
+    # 任一上传失败都会让这一轮的编译现场无法保存. 精确命中已有缓存时不重复保存, 省下上传时间.
+    # 同一 key 已存在或由并发运行抢先保存时, 动作库返回失败, 因此容错, 不让保存阻塞后续步骤.
+    - name: Save build cache
+      id: cache_save
+      if: steps.compile.outputs.status == 'success' && steps.cache.outputs.cache-hit != 'true' && !cancelled()
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          openwrt/dl
+          openwrt/staging_dir
+          openwrt/build_dir
+        key: openwrt-build-${{ env.SOURCE_SHORT }}
 
     - name: Extract build errors
       if: failure()
@@ -668,6 +688,7 @@ jobs:
           /workdir/obj-cmd-macros.txt
           /workdir/ko-symbols.txt
           /workdir/mt-wifi7-migration-check.txt
+          /workdir/changes-full.txt
           openwrt/logs
         retention-days: 90
 
@@ -966,8 +987,10 @@ jobs:
         # status 为条件, 本步骤不写 success 时它们按 skipped 结束, 不会上传不完整的产物.
         # 主要判据是双 itb 都存在: 上传类步骤在编译失败后仍会继续跑, 只凭 Release 页面显示成功
         # 无法区分编译成功与失败的轮次.
+        # 匹配用 *squashfs-sysupgrade.itb 与 *initramfs-recovery.itb: 星号直接接文件名中段,
+        # 不预设 squashfs 与 sysupgrade 之间的分隔符是点还是连字符, 产物前缀改名也不受影响.
         missing=""
-        for f in *.squashfs-sysupgrade.itb *.initramfs-recovery.itb; do
+        for f in *squashfs-sysupgrade.itb *initramfs-recovery.itb; do
           [ -e "$f" ] || missing="$missing $f"
         done
         if [ -n "$missing" ]; then
