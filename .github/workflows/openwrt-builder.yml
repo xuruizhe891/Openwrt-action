@@ -1008,6 +1008,19 @@ jobs:
         #    Release 资产, firmware artifact 的成员与归档包成员.
         cp "${RELEASE_NOTES}" "${RELEASE_NOTES_PREFIX}${BUILD_VERSION_FINAL}.md" 2>/dev/null || true
         cp /workdir/changes-full.txt . 2>/dev/null || true
+        # 0.1 构建日志与符号证据文本复制进固件目录: 于是它们成为 Release 一级资产, 可直接在
+        #     Release 页面打开下载, 不必再进入 build-logs artifact. build.log 体积大, 仍随
+        #     build-logs artifact 保留; 这里按一级可见的清单逐个复制, 缺失时跳过不判失败.
+        for f in build.log build-errors.txt symvers-index.txt module-symvers-index.txt \
+                 kbuild-extra-symbols.txt modpost-results.txt obj-cmd-macros.txt \
+                 ko-symbols.txt mt-wifi7-migration-check.txt; do
+          cp "/workdir/$f" . 2>/dev/null || true
+        done
+        # OpenWrt 构建日志目录打包为一份归档, 一并放到 Release 一级资产; 目录不存在时跳过.
+        if [ -d "$GITHUB_WORKSPACE/openwrt/logs" ]; then
+          tar -cf - -C "$GITHUB_WORKSPACE/openwrt" logs 2>/dev/null \
+            | zstd -T0 -o "build-logs-${BUILD_VERSION_FINAL}.tar.zst" 2>/dev/null || true
+        fi
         if [ -d packages ]; then
           tar -cf - packages | zstd -T0 -o packages.tar.zst
           rm -rf packages
@@ -1054,7 +1067,7 @@ jobs:
 
         # 4. 刷机固件, 引导三段, 设备树, 包清单与校验和, 包内容, 构建统计, 发版说明与全量变动清单
         #    打成一个归档, 一次下载齐全; itb 等单文件仍在 Release 里单独保留, 刷机不需要解包.
-        #    build.log 不进这个包: 它在 build-logs artifact 里, 体积大且与刷机无关.
+        #    build.log 与符号证据文本不进这个包: 它们作为 Release 一级资产单独保留, 体积大且与刷机无关.
         echo "--- 开始打包固件与发版说明归档 ---"
         BUNDLE="firmware-bundle.tar.zst"
         BUNDLE_SRCS=""
