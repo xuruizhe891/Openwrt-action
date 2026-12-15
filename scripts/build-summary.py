@@ -123,7 +123,8 @@ def kernel_timestamp_epoch(build_log):
 
 
 def compile_real_seconds(build_log, package):
-    pattern = re.compile(r"^time: %s/compile#[\d.]+#[\d.]+#([\d.]+)$" % re.escape(package))
+    # 同一次 make 的输出可能把 configure 的输出与 time: 行拼在同一行, 因此匹配行内位置而不限定行首.
+    pattern = re.compile(r"time: %s/compile#[\d.]+#[\d.]+#([\d.]+)\s*$" % re.escape(package))
     try:
         with open(build_log, encoding="utf-8", errors="replace") as fp:
             for line in fp:

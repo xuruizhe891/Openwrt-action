@@ -194,33 +194,16 @@ jobs:
           fi
         fi
 
-        # 将基准提交取到本地. 检出为完整历史(fetch-depth: 0), 正常情况下基准已在本地,
-        # 无需再次取回; 下面保留对象缺失与历史不连通的兼容分支, 供浅克隆配置或历史改写场景使用.
-        # 凭证经 http.extraheader 传递, 且用 --config-env 从环境变量读入: 直接写 -c key=value 会把
-        # token 明文放进进程参数, 而本仓库的 Actions 日志是公开的. 该配置只作用于 github.com.
-        export GIT_AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)"
-        GITHUB_HTTP="--config-env=http.https://github.com/.extraheader=GIT_AUTH_HEADER"
+        # 基准提交对象只从当前已检出的仓库读取, 不向该仓库执行 git fetch.
+        # 检出为完整历史(fetch-depth: 0), 正常情况下基准已在本地; 历史改写或浅克隆时,
+        # 基准对象可能不在本地或与当前提交不连通. 若在此处执行带 --depth 的 fetch,
+        # git 会把完整仓库改为浅克隆, 后续 getver.sh 的提交计数与版本元数据会被截断.
+        # 基准对象缺失或非祖先时, 由下方按 compare 接口的 files 字段输出并注明.
         HAVE_BASE=0
+        ANCESTOR=0
         if [ -n "$BASE_SHA" ]; then
           if git -C openwrt cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             HAVE_BASE=1
-          elif git -C openwrt $GITHUB_HTTP fetch --depth=1 origin "$BASE_SHA" >/dev/null 2>&1; then
-            HAVE_BASE=1
-          fi
-        fi
-
-        # 祖先判断. 浅克隆有两种失败形态: 基准对象尚未取到, 或已取到但作为截断的历史根节点
-        # 与当前提交之间没有连通的历史. 后一种形态下 merge-base 返回非零, 此时按 compare 接口的
-        # ahead_by 取基准到当前的提交数加 50 加深历史, 让当前分支的历史在本地延伸过基准, 再判一次.
-        ANCESTOR=0
-        if [ "$HAVE_BASE" = "1" ]; then
-          if git -C openwrt merge-base --is-ancestor "$BASE_SHA" "$CUR" 2>/dev/null; then
-            ANCESTOR=1
-          else
-            AHEAD=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/${SOURCE_REPO}/compare/${BASE_SHA}...${CUR}" --jq '.ahead_by' 2>/dev/null)
-            if [ -z "$AHEAD" ]; then AHEAD=200; fi
-            git -C openwrt $GITHUB_HTTP fetch --depth=$((AHEAD + 50)) origin "$SOURCE_REF" >/dev/null 2>&1 \
-              || git -C openwrt $GITHUB_HTTP fetch --depth=$((AHEAD + 50)) origin "$CUR" >/dev/null 2>&1
             if git -C openwrt merge-base --is-ancestor "$BASE_SHA" "$CUR" 2>/dev/null; then
               ANCESTOR=1
             fi
@@ -253,7 +236,7 @@ jobs:
             echo "上一节是两次打包之间的净变化, 该数据不受本节略去的影响." >> "$OUT"
           fi
         else
-          # 备用路径: 基准提交已被强制推送覆盖、本地无法取到时, 改取接口的 files 字段.
+          # 备用路径: 基准对象不在本地时(浅克隆或历史改写等), 改取接口的 files 字段.
           echo "生成方式: GitHub compare 接口的 files 字段(该字段上限 300 条, 可能不完整)" >> "$OUT"
           echo "" >> "$OUT"
           if [ -n "$BASE_SHA" ]; then
@@ -361,6 +344,19 @@ jobs:
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
+
+    # 缓存命中时, 源码未变且 stamp 有效的包不会再次执行 Build/Compile 与 Build/Install.
+    # trusted-firmware-a-mt7988-ram-comb 的安装规则把 bl2.bin 直接复制到 BIN_DIR(bin/targets 下),
+    # 该目录不在缓存路径内, 跳过安装阶段会使本轮产物缺少 mt7988-ram-comb-bl2.bin.
+    # 删除该变体的 .built 标记, 使本轮重新执行它的编译与安装阶段.
+    - name: Reset ram-comb bl2 build stamp
+      run: |
+        for f in openwrt/build_dir/target-*/arm-trusted-firmware-mediatek-mt7988-ram-comb/*/.built; do
+          if [ -e "$f" ]; then
+            rm -f "$f"
+            echo "已删除: $f"
+          fi
+        done
 
     - name: Compile the firmware
       id: compile
@@ -1018,12 +1014,14 @@ jobs:
         # 产物校验放在本步骤最前面: 缺少必需产物时先把本步骤判为失败并退出,
         # 后续的构建目录快照分卷打包与归档打包都不再执行; 两个上传步骤以本步骤的
         # status 为条件, 本步骤不写 success 时它们按 skipped 结束, 不会上传不完整的产物.
-        # 主要判据是两个 itb 文件都存在: 上传类步骤在编译失败后仍会继续执行, 只凭 Release 页面显示成功
-        # 无法区分编译成功与失败的轮次.
+        # 必需产物判据覆盖两个 itb 文件与 mt7988-ram-comb-bl2.bin: 上传类步骤在编译失败后仍会继续执行,
+        # 只凭 Release 页面显示成功无法区分编译成功与失败的轮次.
         # 匹配用 *squashfs-sysupgrade.itb 与 *initramfs-recovery.itb: 星号直接接文件名中段,
         # 不预设 squashfs 与 sysupgrade 之间的分隔符是点还是连字符, 产物前缀改名也不受影响.
+        # mt7988-ram-comb-bl2.bin 由包编译阶段直接写入本目录(不在缓存路径内), 缓存命中时若编译阶段
+        # 被跳过而未能重新安装, 在打包前即失败并暴露该缺失.
         missing=""
-        for f in *squashfs-sysupgrade.itb *initramfs-recovery.itb; do
+        for f in *squashfs-sysupgrade.itb *initramfs-recovery.itb mt7988-ram-comb-bl2.bin; do
           [ -e "$f" ] || missing="$missing $f"
         done
         if [ -n "$missing" ]; then
