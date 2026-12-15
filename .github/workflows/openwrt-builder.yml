@@ -274,6 +274,8 @@ jobs:
 
     # 缓存 key 取源码提交的短号: run_number 每次运行都不同, 用作 key 时无法精确命中,
     # 只能退化为前缀匹配, 恢复到的缓存可能与当前代码状态不同.
+    # key 中的 mtime 段标识缓存按「源目录文件 mtime 恢复为提交时间」的 stamp 规则生成;
+    # 该规则变化时改用新段隔离旧缓存, 并以 restore-keys 的最后一条前缀把旧缓存作为首次重建的输入.
     # 恢复与保存拆成两步: actions/cache 的自动保存发生在任务结束阶段, 任务被判定为失败后,
     # 结束阶段的后置步骤按 post-if 的 success() 条件跳过, 于是编译成功而后续步骤失败时构建目录不会被保存.
     # 显式保存的条件取编译成功, 使发布流程失败不影响缓存; 编译失败的轮次不保存, 避免未完成的
@@ -286,9 +288,9 @@ jobs:
           openwrt/dl
           openwrt/staging_dir
           openwrt/build_dir
-        key: openwrt-build-${{ env.SOURCE_SHORT }}
+        key: openwrt-build-mtime-${{ env.SOURCE_SHORT }}
         restore-keys: |
-          openwrt-build-${{ env.SOURCE_SHORT }}-
+          openwrt-build-mtime-
           openwrt-build-
 
     - name: Record disk space
@@ -327,6 +329,16 @@ jobs:
           fi
         done
         exit $fail
+
+    # feeds 源为独立 git 仓库, 不在私有源的检出内容与缓存路径内, 由 Update feeds 重新克隆.
+    # 克隆产生的文件 mtime 为克隆时刻; OpenWrt 的包 stamp 名包含源目录文件路径与 mtime 的 md5
+    # (include/depends.mk 的 find_md5). 未按提交时间恢复 mtime 时, feeds 包在缓存恢复后仍被判定
+    # 为需要重建. 无完整历史的浅克隆取 HEAD 提交时间作为目录内全部文件的时间.
+    - name: Restore feeds mtime
+      run: |
+        for feed in packages luci routing telephony; do
+          python3 "$GITHUB_WORKSPACE/scripts/restore-mtime.py" --root "openwrt/feeds/$feed"
+        done
 
     - name: Install feeds
       run: cd openwrt && ./scripts/feeds install -a
@@ -385,7 +397,7 @@ jobs:
           openwrt/dl
           openwrt/staging_dir
           openwrt/build_dir
-        key: openwrt-build-${{ env.SOURCE_SHORT }}
+        key: openwrt-build-mtime-${{ env.SOURCE_SHORT }}
 
     - name: Extract build errors
       if: failure()
