@@ -33,6 +33,11 @@ on:
         description: '私有源码仓库检出的分支或提交;留空时用默认分支'
         required: false
         default: ''
+      upload_build_dir:
+        description: '是否上传构建目录快照分卷包(默认开启; 每轮约 4GB 上传量与约 4 分钟打包与上传耗时; 仅在明确不需要离线复现时关闭)'
+        required: false
+        type: boolean
+        default: true
 
 env:
   # 私有源码仓库地址
@@ -57,9 +62,9 @@ env:
 permissions:
   contents: write
 
-# 同一分支同一时刻只跑一轮, 不同分支允许并行. 分支名优先取 workflow_dispatch 的 ref 输入;
+# 同一分支同一时刻只执行一轮, 不同分支允许并行. 分支名优先取 workflow_dispatch 的 ref 输入;
 # repository_dispatch 触发时该输入不存在, 改取 client_payload 的 ref; 两者都没有时归入同一组.
-# 不取消进行中的运行: 一轮编译约 40 分钟以上, 被新一轮取消等于整轮作废.
+# 不取消进行中的运行: 一轮编译约 40 分钟以上, 被新一轮取消会使整轮构建作废.
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.ref || github.event.client_payload.ref || 'default' }}
   cancel-in-progress: false
@@ -101,6 +106,19 @@ jobs:
         token: ${{ secrets.SOURCE_REPO_TOKEN }}
         path: openwrt
         persist-credentials: false
+        # 检出完整历史: getver.sh 的提交计数、COMMITCOUNT 与 get_source_date_epoch.sh 的提交时间
+        # 都取自 git 历史. 默认 fetch-depth=1 会使按路径的提交计数得到 1 或 0, 并把 SourceDateEpoch
+        # 取成 HEAD 提交时间, 使产物版本元数据与完整历史仓库不一致. 完整历史同时是下一步恢复 mtime 的前提.
+        fetch-depth: 0
+
+    # 每次检出都会将全部文件 mtime 更新为检出时刻. OpenWrt 的包 stamp 名包含包目录
+    # 全部文件路径与 mtime 的 md5(include/package.mk 的 STAMP_PREPARED 与 include/depends.mk
+    # 的 find_md5), Build/Autoclean 又用 scripts/timestamp.pl 按 mtime 判定是否重建. mtime 被
+    # 更新后, 缓存中的 stamp 名不再匹配, 时间判定为过期, 缓存恢复后仍会全量重编.
+    # 本步骤按 git 提交时间恢复 mtime, 使同一提交在多次检出后得到相同的 stamp 名,
+    # 缓存恢复后只重编源码发生变更的包.
+    - name: Restore source mtime
+      run: python3 "$GITHUB_WORKSPACE/scripts/restore-mtime.py" --root openwrt
 
     # 本步骤必须排在 Restore build cache 之前: 缓存 key 用 SOURCE_SHORT, 该值在这里写入 GITHUB_ENV.
     # 本步骤只读 openwrt 的 git 元数据, 不依赖后续任何步骤, 因此可以前移.
@@ -112,6 +130,7 @@ jobs:
       run: |
         echo "SOURCE_COMMIT=$(git -C openwrt rev-parse HEAD)" >> $GITHUB_ENV
         echo "SOURCE_SHORT=$(git -C openwrt rev-parse --short HEAD)" >> $GITHUB_ENV
+        echo "HEAD_EPOCH=$(git -C openwrt show -s --format=%ct HEAD)" >> $GITHUB_ENV
         echo "SOURCE_REF=${INPUT_REF}" >> $GITHUB_ENV
         # 运行显示名: 优先用 label; 其次用 version; 都没有时留空, run-name 已回退为 run 序号
         if [ -n "${INPUT_LABEL}" ]; then
@@ -125,7 +144,7 @@ jobs:
 
     # 生成相对上一次打包的逐文件增删清单. 目的是不受 GitHub compare 接口 files 字段
     # 300 条上限的限制, 并把清单随固件包一起分发, 使这份记录不依赖接口长期可用.
-    # 本步骤只产出这份清单文件, 失败不阻塞编译: 生成失败时文件里留一行失败原因, 后续打包步骤照常带上该文件.
+    # 本步骤只产出这份清单文件, 失败不阻塞编译: 生成失败时文件内写入一行失败原因, 后续打包步骤照常包含该文件.
     # 全程只读取两个仓库, 不向任何仓库写入提交.
     - name: Generate full change list
       continue-on-error: true
@@ -142,9 +161,9 @@ jobs:
         : > "$OUT"
 
         # 取上一次打包的基准. 判据与 Generate release notes 相同: 非草稿, 有发布时间,
-        # tagName 不等于本轮版本号, 按发布时间取最近一条. 两份产物用同一判据, 指向同一基准.
-        # 版本号来自 workflow 输入, 不能直接拼进 jq 表达式, 所以先落成文件再交给 python 读,
-        # 避免输入内容被当成表达式的一部分执行.
+        # tagName 不等于当前版本号, 按发布时间取最近一条. 两份产物用同一判据, 指向同一基准.
+        # 版本号来自 workflow 输入, 不能直接拼进 jq 表达式, 因此先写入文件再交给 python 读取,
+        # 避免输入内容被当作表达式的一部分执行.
         BASE_TAG=""
         BASE_SHA=""
         BASE_AT=""
@@ -175,10 +194,10 @@ jobs:
           fi
         fi
 
-        # 把基准提交拉到本地. 检出默认 fetch-depth 为 1, 本地只有当前一个提交.
+        # 将基准提交取到本地. 检出为完整历史(fetch-depth: 0), 正常情况下基准已在本地,
+        # 无需再次取回; 下面保留对象缺失与历史不连通的兼容分支, 供浅克隆配置或历史改写场景使用.
         # 凭证经 http.extraheader 传递, 且用 --config-env 从环境变量读入: 直接写 -c key=value 会把
         # token 明文放进进程参数, 而本仓库的 Actions 日志是公开的. 该配置只作用于 github.com.
-        # 浅拉单个提交得到的是人为的根, 与当前提交之间没有连通的历史, 因此还要按需加深.
         export GIT_AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)"
         GITHUB_HTTP="--config-env=http.https://github.com/.extraheader=GIT_AUTH_HEADER"
         HAVE_BASE=0
@@ -190,9 +209,9 @@ jobs:
           fi
         fi
 
-        # 祖先判断. 浅克隆有两种失败形态: 基准对象可能尚未拉到, 或已拉到但作为人为的根与当前提交
-        # 之间没有连通的历史. 后一种形态下 merge-base 返回非零, 此时按 compare 接口的 ahead_by
-        # 加深到基准到当前的提交数加 50, 让当前分支的历史在本地延伸过基准, 再判一次.
+        # 祖先判断. 浅克隆有两种失败形态: 基准对象尚未取到, 或已取到但作为截断的历史根节点
+        # 与当前提交之间没有连通的历史. 后一种形态下 merge-base 返回非零, 此时按 compare 接口的
+        # ahead_by 取基准到当前的提交数加 50 加深历史, 让当前分支的历史在本地延伸过基准, 再判一次.
         ANCESTOR=0
         if [ "$HAVE_BASE" = "1" ]; then
           if git -C openwrt merge-base --is-ancestor "$BASE_SHA" "$CUR" 2>/dev/null; then
@@ -234,7 +253,7 @@ jobs:
             echo "上一节是两次打包之间的净变化, 该数据不受本节略去的影响." >> "$OUT"
           fi
         else
-          # 备用路径: 基准提交已被强制推送覆盖, 本地拉不到时, 改取接口的 files 字段.
+          # 备用路径: 基准提交已被强制推送覆盖、本地无法取到时, 改取接口的 files 字段.
           echo "生成方式: GitHub compare 接口的 files 字段(该字段上限 300 条, 可能不完整)" >> "$OUT"
           echo "" >> "$OUT"
           if [ -n "$BASE_SHA" ]; then
@@ -253,12 +272,12 @@ jobs:
         echo "生成时刻: $(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$OUT"
         wc -l "$OUT"
 
-    # 缓存 key 用源码提交短号: run_number 每轮都不同, 用它做 key 时精确命中不可能发生,
-    # 每轮都退化为前缀匹配, 恢复到的缓存可能与当前代码状态不同.
-    # 恢复与保存拆成两步: 动作库自带的保存发生在 job 收尾, 而 job 被判定为失败后收尾的后置步骤
-    # 按 post-if 的 success() 条件跳过, 于是编译成功而后续步骤失败时这一轮的编译现场不会被保存.
-    # 显式保存的条件取编译成功, 使发布链失败不影响缓存; 编译失败的轮次不保存, 避免把未完成的
-    # stamp 与编译到一半的目标文件带进下一轮的增量判断.
+    # 缓存 key 取源码提交的短号: run_number 每次运行都不同, 用作 key 时无法精确命中,
+    # 只能退化为前缀匹配, 恢复到的缓存可能与当前代码状态不同.
+    # 恢复与保存拆成两步: actions/cache 的自动保存发生在任务结束阶段, 任务被判定为失败后,
+    # 结束阶段的后置步骤按 post-if 的 success() 条件跳过, 于是编译成功而后续步骤失败时构建目录不会被保存.
+    # 显式保存的条件取编译成功, 使发布流程失败不影响缓存; 编译失败的轮次不保存, 避免未完成的
+    # stamp 与编译未完成的目标文件影响下一轮的增量判断.
     - name: Restore build cache
       id: cache
       uses: actions/cache/restore@v4
@@ -287,11 +306,11 @@ jobs:
 
     - name: Verify feeds lock
       run: |
-        # 声明与实际的一致性校验: feeds.conf.default 声明的固定 commit 必须与实际拉到的相同.
+        # 声明与实际的一致性校验: feeds.conf.default 声明的固定 commit 必须与实际取到的相同.
         # 声明形如 ^commit 时可重复校验; 不符属配置或拉取事故, 直接失败.
         # 无固定声明时打印警告并跳过该 feed, 不计失败; 有声明时维持严格比对.
-        # 无声明形态出现在 feeds 源尚未固定到具体提交的历史基线上, 该形态此前误拦过按历史提交
-        # 重编的轮次, 因此改为警告放行, 保留警告行以便审计.
+        # 无声明形态出现在 feeds 源尚未固定到具体提交的历史基线上, 该形态曾在按历史提交
+        # 重编的轮次被拦截, 因此改为警告放行, 保留警告行以便审计.
         fail=0
         for feed in packages luci routing telephony; do
           lock=$(grep "^src-git $feed " openwrt/feeds.conf.default | sed -n 's/.*\^\([0-9a-f]\{40\}\)$/\1/p')
@@ -341,9 +360,9 @@ jobs:
         # 整体仍有失败时 make 以非零退出, 退出码经 pipefail 传到本步骤, 本步骤直接失败.
         echo -e "parallel compile (make -j8 V=s -k)"
         make -j8 V=s -k 2>&1 | tee /workdir/build.log
-        # 本步骤开头已设 pipefail, make 非零退出时执行不到这一行; 而步骤失败后它的 outputs 不会被
-        # 后续步骤读到, 所以 if: steps.compile.outputs.status == 'success' 实际依据的是本步骤成功这一事实,
-        # 这一行只是显式的标记. 保留它是因为多个后续步骤的判定条件已写成这个形态, 删除要连带改多处条件.
+        # 本步骤开头已设 pipefail, make 非零退出时不会执行到该行; 而步骤失败后其 outputs 不会被
+        # 后续步骤读取, 所以 if: steps.compile.outputs.status == 'success' 实际依据的是本步骤成功这一事实,
+        # 该行只作为显式标记. 保留它是因为多个后续步骤的判定条件已写成这个形态, 删除需同步修改多处判断条件.
         echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
@@ -353,9 +372,9 @@ jobs:
       if: (!cancelled())
       run: df -hT
 
-    # 编译成功后立即保存缓存, 不等到发布链结束: 保存动作体积大, 若排在多个上传步骤之后,
-    # 任一上传失败都会让这一轮的编译现场无法保存. 精确命中已有缓存时不重复保存, 省下上传时间.
-    # 同一 key 已存在或由并发运行抢先保存时, 动作库返回失败, 因此容错, 不让保存阻塞后续步骤.
+    # 编译成功后立即保存缓存, 不等到发布流程结束: 缓存保存的数据量大, 若排在多个上传步骤之后,
+    # 任一上传失败都会使本次构建目录无法保存. 精确命中已有缓存时不重复保存, 减少上传时间.
+    # 同一 key 已存在或由并发运行抢先保存时, actions/cache 返回失败, 因此容错, 避免缓存保存阻塞后续步骤.
     - name: Save build cache
       id: cache_save
       if: steps.compile.outputs.status == 'success' && steps.cache.outputs.cache-hit != 'true' && !cancelled()
@@ -383,7 +402,7 @@ jobs:
       if: (!cancelled())
       continue-on-error: true
       run: |
-        # 目的: 把符号传递关系上的三个位置记成文本证据
+        # 目的: 将符号传递关系上的三个位置记录为文本证据
         #   (导出端: 各 Kbuild M= 目录的 Module.symvers / 收集端: symvers/<包名>.symvers / 注入端: KBUILD_EXTRA_SYMBOLS)
         # 以及编译宏与导入导出符号的事实, 写成六个文本文件, 随 build-logs artifact 归档.
         # 全部步骤容错, 任何一步失败都不阻塞后续步骤与上传.
@@ -398,7 +417,7 @@ jobs:
         {
           echo "# 收集端产物: 符号收集钩子汇总出的 <包名>.symvers"
           echo "# 格式: 行数<TAB>字节数<TAB>路径"
-          echo "# 如何读: 某包的 symvers 行数明显少于它子目录 Module.symvers 的行数时, 收集端读错了位置(见 mt_wifi_cmn 目录准则 7.5)"
+          echo "# 如何读: 某包的 symvers 行数明显少于其子目录 Module.symvers 的行数时, 收集端未读取到正确位置(见 mt_wifi_cmn 目录准则 7.5)"
           find "$B" -path '*/symvers/*.symvers' -type f 2>/dev/null | sort | while read -r f; do
             printf '%s\t%s\t%s\n' "$(wc -l < "$f" 2>/dev/null || echo 0)" "$(stat -c %s "$f" 2>/dev/null || echo 0)" "${f#$W/}"
           done
@@ -406,7 +425,7 @@ jobs:
 
         # 2) 导出端: 全部 Module.symvers 与 Module.symvers.tmp, 逐个全量输出(每份通常只有几十行)
         {
-          echo "# 导出端产物: 每个 Kbuild M= 目录下的 Module.symvers 与合并中间件 Module.symvers.tmp"
+          echo "# 导出端产物: 每个 Kbuild M= 目录下的 Module.symvers 与合并过程中的临时文件 Module.symvers.tmp"
           echo "# 如何读: 第四列是导出形态(EXPORT_SYMBOL 或 EXPORT_SYMBOL_GPL), 决定下游闭源模块能否引用"
           find "$B" \( -name 'Module.symvers' -o -name 'Module.symvers.tmp' \) -type f 2>/dev/null | sort | while read -r f; do
             echo "=== ${f#$W/}  行数=$(wc -l < "$f" 2>/dev/null || echo 0)  字节=$(stat -c %s "$f" 2>/dev/null || echo 0)"
@@ -415,7 +434,7 @@ jobs:
           done
         } > "$OUT/module-symvers-index.txt" 2>/dev/null
 
-        # 3) 注入端: build.log 里每条 KBUILD_EXTRA_SYMBOLS= 的行号与内容, 加去重后的可见文件集合与首次出现行号
+        # 3) 注入端: build.log 中每条 KBUILD_EXTRA_SYMBOLS= 的行号与内容, 以及去重后的可见文件集合与首次出现行号
         python3 - "$LOG" > "$OUT/kbuild-extra-symbols.txt" 2>/dev/null <<'PYEOF'
         import re, sys
         path = sys.argv[1]
@@ -463,7 +482,7 @@ jobs:
         # 5) 编译宏: 五个 mtk 包构建树里每个 .o.cmd 的 -D 全集
         {
           echo "# 编译宏: 每个目标文件 .o.cmd 里的 -D 全集(去重排序)"
-          echo "# 如何读: 源码里 grep 到 #ifdef 不等于编译时该宏生效; .o.cmd 是最终判定依据"
+          echo "# 如何读: 源码中检索到 #ifdef 不等于编译时该宏生效; .o.cmd 是最终判定依据"
           for pkg in mt_wifi_cmn mt_wifi7 mt_hwifi warp pce; do
             for d in "$B"/target-*/linux-*/"$pkg"; do
               [ -d "$d" ] || continue
@@ -498,7 +517,7 @@ jobs:
           done
         } > "$OUT/ko-symbols.txt" 2>/dev/null
 
-        # 7) 索引文件自检: 行数与字节数打一行汇总, 便于在 Actions 页面直接看产物是否为空
+        # 7) 索引文件自检: 每个文件输出一行, 包含行数与字节数, 便于在 Actions 页面直接查看产物是否为空
         for f in symvers-index.txt module-symvers-index.txt kbuild-extra-symbols.txt modpost-results.txt obj-cmd-macros.txt ko-symbols.txt; do
           printf '%s: %s 行, %s 字节\n' "$f" "$(wc -l < "$OUT/$f" 2>/dev/null || echo 0)" "$(stat -c %s "$OUT/$f" 2>/dev/null || echo 0)"
         done
@@ -580,7 +599,7 @@ jobs:
                 fi
               fi
             else
-              echo "FAIL: 缺少 $(dirname "$d")/symvers/mt_wifi7.symvers, 收集钩子未产出或读错位置"
+              echo "FAIL: 缺少 $(dirname "$d")/symvers/mt_wifi7.symvers, 收集钩子未产出或未读取到正确位置"
             fi
           done
           echo
@@ -716,7 +735,7 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
       run: |
-        # 发版说明只回答一个问题: 这次固件相对上次打包改了哪些代码.
+        # 发版说明只回答一个问题: 本次固件相对上次打包改了哪些代码.
         # 上次打包的代码状态取自那个 Release 的 version.txt 里的 commit 字段, 不按分支名或分支头推测,
         # 因此上次打包一定是一次真正产出过固件的轮次. 领先与落后用 compare 接口计算,
         # 落后这一侧覆盖 reset 场景: 被强制推送覆盖掉, 这版固件里已经不存在的提交单独列出.
@@ -803,7 +822,7 @@ jobs:
             lines = []
             lines.append("# %s 固件发布说明(%s)" % (cur_version, today))
             lines.append("")
-            lines.append("版本 %s, 构建时刻 %s (UTC+8, 本轮 CI 生成这份说明时取得)" % (cur_version, now))
+            lines.append("版本 %s, 构建时刻 %s (UTC+8, 生成说明时取得)" % (cur_version, now))
             lines.append("")
             lines.append("| | 版本 | 代码状态 | 构建时刻(UTC+8) |")
             lines.append("|---|---|---|---|")
@@ -855,8 +874,8 @@ jobs:
                 lines.append("| 上次 | 未找到上一次打包的 Release | - | - |")
             lines.append("")
             lines.append(
-                "构建时刻的来源: 本次一行是本轮 CI 生成这份说明时取得的 UTC+8 时刻, "
-                "同一值写入 version.txt 的 built_at; 上次一行读取的是上次 Release 的 version.txt 里 built_at."
+                "构建时刻的来源: 本次一行是生成说明时按 UTC+8 取得的时刻, "
+                "同一值写入 version.txt 的 built_at; 上次一行读取上次 Release 的 version.txt 中的 built_at."
             )
 
             lines.append("")
@@ -978,14 +997,16 @@ jobs:
       if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
       env:
         # 与发版说明同一秒的构建时刻, 由 Generate release notes 步骤输出, 写法为 ISO 形态(带 +0800 偏移).
-        # 该步骤未运行(例如关闭 Release 上传)时为空串, built_at 回退为当场取时, 行为与原来一致.
+        # 该步骤未运行(例如关闭 Release 上传)时为空串, built_at 回退为在该步骤中取得的当前时间, 行为与原来一致.
         BUILD_TIME_ISO: ${{ steps.notes.outputs.build_time_iso }}
+        # 构建目录快照分卷包开关: 默认开启; 仅在明确不需要离线复现时关闭.
+        INPUT_UPLOAD_BUILD_DIR: ${{ github.event.inputs.upload_build_dir || 'true' }}
       run: |
         cd openwrt/bin/targets/*/*
-        # 产物校验放在本步骤最前面: 缺必需产物时先把本步骤判为失败并退出,
-        # 后面几十分钟的编译现场分卷打包与归档打包都不再执行; 两个上传步骤以本步骤的
+        # 产物校验放在本步骤最前面: 缺少必需产物时先把本步骤判为失败并退出,
+        # 后续的构建目录快照分卷打包与归档打包都不再执行; 两个上传步骤以本步骤的
         # status 为条件, 本步骤不写 success 时它们按 skipped 结束, 不会上传不完整的产物.
-        # 主要判据是双 itb 都存在: 上传类步骤在编译失败后仍会继续跑, 只凭 Release 页面显示成功
+        # 主要判据是两个 itb 文件都存在: 上传类步骤在编译失败后仍会继续执行, 只凭 Release 页面显示成功
         # 无法区分编译成功与失败的轮次.
         # 匹配用 *squashfs-sysupgrade.itb 与 *initramfs-recovery.itb: 星号直接接文件名中段,
         # 不预设 squashfs 与 sysupgrade 之间的分隔符是点还是连字符, 产物前缀改名也不受影响.
@@ -1009,7 +1030,7 @@ jobs:
         cp "${RELEASE_NOTES}" "${RELEASE_NOTES_PREFIX}${BUILD_VERSION_FINAL}.md" 2>/dev/null || true
         cp /workdir/changes-full.txt . 2>/dev/null || true
         # 0.1 构建日志与符号证据文本复制进固件目录: 于是它们成为 Release 一级资产, 可直接在
-        #     Release 页面打开下载, 不必再进入 build-logs artifact. build.log 体积大, 仍随
+        #     Release 页面打开下载, 不必再从 build-logs artifact 获取. build.log 体积大, 仍随
         #     build-logs artifact 保留; 这里按一级可见的清单逐个复制, 缺失时跳过不判失败.
         for f in build.log build-errors.txt symvers-index.txt module-symvers-index.txt \
                  kbuild-extra-symbols.txt modpost-results.txt obj-cmd-macros.txt \
@@ -1029,33 +1050,39 @@ jobs:
         #    因为构建目录里同时存在大量与本设备无关的移动芯片 dtb.
         cp "$GITHUB_WORKSPACE"/openwrt/build_dir/target-*/linux-*/image-mt7988d-tplink-tl-7dr7230-v2.dtb ./mt7988d-tplink-tl-7dr7230-v2.dtb 2>/dev/null || true
 
-        # 2. 分卷打包编译现场: build_dir 的目标架构目录, host 侧目录与 staging_dir 全部顶层目录
+        # 2. 分卷打包构建目录快照: 默认开启(每轮约 4GB 上传量与约 4 分钟打包与上传耗时),
+        #    仅在明确不需要离线复现时通过 upload_build_dir=false 关闭.
+        #    build_dir 的目标架构目录, host 侧目录与 staging_dir 全部顶层目录
         #    合成一个 tar 流再按单卷 1500M 切片, 一个卷序列对应一次完整还原.
         #    单卷取 1500M 是为避开 GitHub Release 单文件 2048M 的上限;
         #    压缩与切片直接从管道输出, 磁盘上不留未压缩的中间副本.
-        echo "--- 开始分卷打包编译现场 ---"
-        SRCS=""
-        for d in target-aarch64_generic+cortex-a73_musl host hostpkg; do
-          [ -d "$GITHUB_WORKSPACE/openwrt/build_dir/$d" ] && SRCS="$SRCS build_dir/$d"
-        done
-        for d in "$GITHUB_WORKSPACE"/openwrt/build_dir/toolchain-*; do
-          [ -d "$d" ] && SRCS="$SRCS build_dir/$(basename "$d")"
-        done
-        for d in "$GITHUB_WORKSPACE"/openwrt/staging_dir/*; do
-          [ -d "$d" ] && SRCS="$SRCS staging_dir/$(basename "$d")"
-        done
-        if [ -n "$SRCS" ]; then
-          tar -cf - -C "$GITHUB_WORKSPACE/openwrt" $SRCS \
-            | zstd -T0 -3 \
-            | split -b 1500M -d - build-dir.tar.zst.part
-          echo "--- 编译现场分卷打包完成, 分卷清单: ---"
-          ls -lh build-dir.tar.zst.part* || true
+        if [ "${INPUT_UPLOAD_BUILD_DIR}" = "true" ]; then
+          echo "--- 开始分卷打包构建目录快照 ---"
+          SRCS=""
+          for d in target-aarch64_generic+cortex-a73_musl host hostpkg; do
+            [ -d "$GITHUB_WORKSPACE/openwrt/build_dir/$d" ] && SRCS="$SRCS build_dir/$d"
+          done
+          for d in "$GITHUB_WORKSPACE"/openwrt/build_dir/toolchain-*; do
+            [ -d "$d" ] && SRCS="$SRCS build_dir/$(basename "$d")"
+          done
+          for d in "$GITHUB_WORKSPACE"/openwrt/staging_dir/*; do
+            [ -d "$d" ] && SRCS="$SRCS staging_dir/$(basename "$d")"
+          done
+          if [ -n "$SRCS" ]; then
+            tar -cf - -C "$GITHUB_WORKSPACE/openwrt" $SRCS \
+              | zstd -T0 -3 \
+              | split -b 1500M -d - build-dir.tar.zst.part
+            echo "--- 构建目录快照分卷打包完成, 分卷清单: ---"
+            ls -lh build-dir.tar.zst.part* || true
+          else
+            echo "不存在可打包的构建目录, 跳过构建目录快照分卷打包"
+          fi
         else
-          echo "编译现场目录一个都不存在, 跳过"
+          echo "--- upload_build_dir 已关闭, 跳过构建目录快照分卷打包 ---"
         fi
 
-        # 3. 先把 build-info.txt 与 version.txt 写齐, 再打包归档;
-        #    这两个文件若在归档之后才生成, firmware-bundle.tar.zst 里就没有它们.
+        # 3. 先写入 build-info.txt 与 version.txt, 再打包归档;
+        #    这两个文件若在归档之后才生成, firmware-bundle.tar.zst 中将缺少它们.
         cp /workdir/build-info.txt . 2>/dev/null || true
         {
           echo "version: ${BUILD_VERSION_FINAL}"
@@ -1066,8 +1093,8 @@ jobs:
         } > version.txt
 
         # 4. 刷机固件, 引导三段, 设备树, 包清单与校验和, 包内容, 构建统计, 发版说明与全量变动清单
-        #    打成一个归档, 一次下载齐全; itb 等单文件仍在 Release 里单独保留, 刷机不需要解包.
-        #    build.log 与符号证据文本不进这个包: 它们作为 Release 一级资产单独保留, 体积大且与刷机无关.
+        #    打成一个归档, 一次下载齐全; itb 等单文件仍在 Release 中单独保留, 刷机时不需要解包.
+        #    build.log 与符号证据文本不加入此归档包: 它们作为 Release 一级资产单独保留, 体积大且与刷机无关.
         echo "--- 开始打包固件与发版说明归档 ---"
         BUNDLE="firmware-bundle.tar.zst"
         BUNDLE_SRCS=""
@@ -1078,11 +1105,47 @@ jobs:
           tar -cf - $BUNDLE_SRCS | zstd -T0 -o "$BUNDLE"
           ls -lh "$BUNDLE" || true
         else
-          echo "没有可打包的固件产物, 跳过"
+          echo "没有可打包的固件产物, 跳过归档包生成"
         fi
 
         echo "FIRMWARE=$PWD" >> $GITHUB_ENV
         echo "status=success" >> $GITHUB_OUTPUT
+
+    # 编译完成后生成只读汇总与版本审计(build-summary.txt 与 audit-version.txt):
+    # 配置面与软件源状态供本地会话对比, 版本串与完整历史的期望值对照可暴露浅检出导致的计数缺失.
+    # 本步骤失败不阻塞上传; 输出同时写入运行页面 Summary 与固件目录.
+    - name: Generate build summary
+      if: steps.organize.outputs.status == 'success' && !cancelled()
+      continue-on-error: true
+      env:
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+      run: |
+        if [ -f "$FIRMWARE/version.txt" ]; then cp "$FIRMWARE/version.txt" /workdir/version.txt; fi
+        python3 "$GITHUB_WORKSPACE/scripts/build-summary.py" \
+          --root openwrt \
+          --workdir /workdir \
+          --version "${BUILD_VERSION_FINAL}" \
+          --commit "${SOURCE_COMMIT}" \
+          --ref "${SOURCE_REF}" \
+          --head-epoch "${HEAD_EPOCH}" \
+          --cache-hit "${CACHE_HIT:-false}" || true
+        for f in build-summary.txt audit-version.txt; do
+          if [ -f "/workdir/$f" ]; then cp "/workdir/$f" "$FIRMWARE/"; fi
+        done
+        if [ -n "${GITHUB_STEP_SUMMARY}" ]; then
+          for f in build-summary.txt audit-version.txt; do
+            if [ -f "/workdir/$f" ]; then
+              {
+                echo "## ${f}"
+                echo ''
+                echo '```'
+                cat "/workdir/$f"
+                echo '```'
+                echo ''
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+        fi
 
     - name: Upload firmware directory
       uses: actions/upload-artifact@main
