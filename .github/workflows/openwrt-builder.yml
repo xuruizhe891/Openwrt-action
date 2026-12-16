@@ -1185,13 +1185,76 @@ jobs:
         name: firmware-${{ env.BUILD_VERSION_FINAL }}${{ env.DEVICE_NAME }}
         path: ${{ env.FIRMWARE }}
 
+    # 发布顺序: 先创建或复用草稿 Release, 逐个上传资产并核对远端大小, 全部完成后才发布.
+    # 旧实现把固件目录整批交给 action-gh-release 并发上传, 三个 1.5GB 快照分卷同时上传时
+    # GitHub 返回 502, Release 停在草稿且缺卷; 改为 gh CLI 串行上传并加失败重试,
+    # 任一资产失败时 Release 保持草稿, 重跑可从草稿继续覆盖上传.
     - name: Upload firmware to release
-      uses: softprops/action-gh-release@master
       if: steps.organize.outputs.status == 'success' && steps.notes.outputs.status == 'success' && !cancelled()
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ steps.notes.outputs.release_tag }}
-        body_path: ${{ env.RELEASE_NOTES }}
-        files: ${{ env.FIRMWARE }}/*
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_REPO: ${{ github.repository }}
+        RELEASE_TAG: ${{ steps.notes.outputs.release_tag }}
+      run: |
+        set -euo pipefail
+
+        # 已发布的同版本号 Release 拒绝覆盖: 每轮版本号必须递进, 已发布资产不再变动.
+        if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+          is_draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')
+          if [ "$is_draft" != "true" ]; then
+            echo "Release $RELEASE_TAG 已发布, 拒绝覆盖" >&2
+            exit 1
+          fi
+          gh release edit "$RELEASE_TAG" --title "$RELEASE_TAG" --notes-file "$RELEASE_NOTES"
+        else
+          gh release create "$RELEASE_TAG" --draft --title "$RELEASE_TAG" --notes-file "$RELEASE_NOTES"
+        fi
+
+        upload_with_retry() {
+          file="$1"
+          name="${file##*/}"
+          size=$(stat -c %s "$file")
+          attempt=0
+          while [ "$attempt" -lt 3 ]; do
+            attempt=$((attempt + 1))
+            echo "上传 $name 第 $attempt 次, $size 字节"
+            if timeout 1800 gh release upload "$RELEASE_TAG" "$file" --clobber; then
+              remote_size=$(gh release view "$RELEASE_TAG" --json assets \
+                --jq "[.assets[] | select(.name == \"$name\")][0].size" 2>/dev/null || true)
+              if [ "$remote_size" = "$size" ]; then
+                echo "上传成功并已核对大小: $name ($remote_size 字节)"
+                return 0
+              fi
+              echo "上传后远端大小不符: $name 远端 ${remote_size:-缺失}, 本地 $size" >&2
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep $((attempt * 30)); fi
+          done
+          echo "资产上传失败: $name" >&2
+          return 1
+        }
+
+        # 先传小文件, 再逐个传构建目录快照分卷; 全程串行, 避免大文件并发上传触发 502.
+        found=0
+        for file in "$FIRMWARE"/*; do
+          [ -f "$file" ] || continue
+          name="${file##*/}"
+          case "$name" in
+            build-dir.tar.zst.part*) continue ;;
+          esac
+          found=1
+          upload_with_retry "$file"
+        done
+        for file in "$FIRMWARE"/build-dir.tar.zst.part*; do
+          [ -f "$file" ] || continue
+          found=1
+          upload_with_retry "$file"
+        done
+        if [ "$found" -ne 1 ]; then
+          echo "固件目录没有可上传文件: $FIRMWARE" >&2
+          exit 1
+        fi
+
+        # 全部资产上传并核对成功后, 才把草稿 Release 转为已发布.
+        gh release edit "$RELEASE_TAG" --draft=false --title "$RELEASE_TAG" --notes-file "$RELEASE_NOTES" --latest
+        echo "Release 已发布: $RELEASE_TAG"
     # 运行记录与 Release 都不做主动清理: Release 全部保留, 运行记录由平台 90 天保留期自然过期.
