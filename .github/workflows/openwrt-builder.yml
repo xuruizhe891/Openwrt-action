@@ -259,6 +259,9 @@ jobs:
     # 只能退化为前缀匹配, 恢复到的缓存可能与当前代码状态不同.
     # key 中的 mtime 段标识缓存按「源目录文件 mtime 恢复为提交时间」的 stamp 规则生成;
     # 该规则变化时改用新段隔离旧缓存, 并以 restore-keys 的最后一条前缀把旧缓存作为首次重建的输入.
+    # v2 代际对应的规则变更: 编译前移除 mt_wifi7 的 .no_autorebuild 标记(见 Reset cached package
+    # build stamps), 使 mt_wifi7 源码变化能够重新参与 STAMP_PREPARED 与 Build/Autoclean 的判定;
+    # 按旧规则保存的缓存只作为首次重建的输入, 不再作为精确命中来源.
     # 恢复与保存拆成两步: actions/cache 的自动保存发生在任务结束阶段, 任务被判定为失败后,
     # 结束阶段的后置步骤按 post-if 的 success() 条件跳过, 于是编译成功而后续步骤失败时构建目录不会被保存.
     # 显式保存的条件取编译成功, 使发布流程失败不影响缓存; 编译失败的轮次不保存, 避免未完成的
@@ -271,8 +274,9 @@ jobs:
           openwrt/dl
           openwrt/staging_dir
           openwrt/build_dir
-        key: openwrt-build-mtime-${{ env.SOURCE_SHORT }}
+        key: openwrt-build-mtime-v2-${{ env.SOURCE_SHORT }}
         restore-keys: |
+          openwrt-build-mtime-v2-
           openwrt-build-mtime-
           openwrt-build-
 
@@ -358,6 +362,23 @@ jobs:
           fi
         done
 
+    # mt_wifi7 的 Build/Compile 末尾会 touch $(PKG_BUILD_DIR)/.no_autorebuild。include/package.mk
+    # 在该标记存在时把 STAMP_PREPARED 固定为缓存中的旧 stamp, 并关闭 Build/Autoclean; 此后包目录
+    # 源码即使变化也不会重新 Prepare 或重编, 缓存恢复后编译只重新链接旧的 .o 文件, 源码变更
+    # 不会进入产物。
+    # 编译前删除该标记, 让 OpenWrt 按包目录的 mtime 指纹重新判定: 指纹一致时保持增量, 指纹变化时
+    # STAMP_PREPARED 指向新的 stamp, 清空 PKG_BUILD_DIR 后重建整个 mt_wifi7 包; 无缓存或首次构建
+    # 时仍由 OpenWrt 按常规从零准备与编译. 这使全量或增量由源码与 stamp 的匹配结果自动决定,
+    # 无需人工选择.
+    - name: Reset cached package build stamps
+      run: |
+        for f in openwrt/build_dir/target-*/linux-*/mt_wifi7/.no_autorebuild; do
+          if [ -e "$f" ]; then
+            rm -f "$f"
+            echo "已删除: $f"
+          fi
+        done
+
     - name: Compile the firmware
       id: compile
       run: |
@@ -393,7 +414,7 @@ jobs:
           openwrt/dl
           openwrt/staging_dir
           openwrt/build_dir
-        key: openwrt-build-mtime-${{ env.SOURCE_SHORT }}
+        key: openwrt-build-mtime-v2-${{ env.SOURCE_SHORT }}
 
     - name: Extract build errors
       if: failure()
