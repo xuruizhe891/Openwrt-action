@@ -120,8 +120,9 @@ jobs:
     - name: Restore source mtime
       run: python3 "$GITHUB_WORKSPACE/scripts/restore-mtime.py" --root openwrt
 
-    # 本步骤必须排在 Restore build cache 之前: 缓存 key 用 SOURCE_SHORT, 该值在这里写入 GITHUB_ENV.
-    # 本步骤只读 openwrt 的 git 元数据, 不依赖后续任何步骤, 因此可以前移.
+    # 本步骤必须排在三条 Restore cache 之前: staging_dir 与 build_dir 的 key 用 SOURCE_SHORT,
+    # dl 的 key 用 DL_FINGERPRINT, 两个值都在这里写入 GITHUB_ENV.
+    # 本步骤只读 openwrt 的 git 元数据与 feeds.conf.default, 不依赖后续任何步骤, 因此可以前移.
     - name: Record source commit
       env:
         INPUT_REF: ${{ inputs.ref || github.event.client_payload.ref || env.SOURCE_REPO_REF }}
@@ -132,6 +133,12 @@ jobs:
         echo "SOURCE_SHORT=$(git -C openwrt rev-parse --short HEAD)" >> $GITHUB_ENV
         echo "HEAD_EPOCH=$(git -C openwrt show -s --format=%ct HEAD)" >> $GITHUB_ENV
         echo "SOURCE_REF=${INPUT_REF}" >> $GITHUB_ENV
+        # dl 缓存的内容指纹: 由源码仓库跟踪的 dl 文件(路径与 blob hash)和源码仓库的 feeds.conf.default
+        # 共同决定. 取「构建前可确定且构建前后不变」的输入, 恢复与保存两端使用同一环境值, 保证 key 一致;
+        # 不能对 dl 目录整体取哈希, 因为保存时 dl 已含 make download 下载的上游包, 目录内容已变化.
+        DL_FP=$( { git -C openwrt ls-files -s dl; sha256sum openwrt/feeds.conf.default; } | sha256sum | cut -c1-16 )
+        echo "DL_FINGERPRINT=${DL_FP}" >> $GITHUB_ENV
+        echo "缓存指纹: dl=${DL_FP}"
         # 运行显示名: 优先用 label; 其次用 version; 都没有时留空, run-name 已回退为 run 序号
         if [ -n "${INPUT_LABEL}" ]; then
           echo "RUN_LABEL=${INPUT_LABEL}" >> $GITHUB_ENV
@@ -255,30 +262,46 @@ jobs:
         echo "生成时刻: $(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$OUT"
         wc -l "$OUT"
 
-    # 缓存 key 取源码提交的短号: run_number 每次运行都不同, 用作 key 时无法精确命中,
-    # 只能退化为前缀匹配, 恢复到的缓存可能与当前代码状态不同.
-    # key 中的 mtime 段标识缓存按「源目录文件 mtime 恢复为提交时间」的 stamp 规则生成;
-    # 该规则变化时改用新段隔离旧缓存, 并以 restore-keys 的最后一条前缀把旧缓存作为首次重建的输入.
-    # v2 代际对应的规则变更: 编译前移除 mt_wifi7 的 .no_autorebuild 标记(见 Reset cached package
-    # build stamps), 使 mt_wifi7 源码变化能够重新参与 STAMP_PREPARED 与 Build/Autoclean 的判定;
-    # 按旧规则保存的缓存只作为首次重建的输入, 不再作为精确命中来源.
+    # 缓存按内容类别拆成三条, 各自独立寻址、恢复与淘汰:
+    #   dl: 内容由源码仓库跟踪的 dl 文件与 feeds 固定声明决定, 变化最慢, key 用内容指纹精确寻址,
+    #       内容不变即可跨轮命中, 多数轮次不需要保存;
+    #   staging_dir 与 build_dir: key 取源码提交短号, 源码未变精确命中, 源码变化时由 restore-keys
+    #       前缀恢复最近一条, 再由 OpenWrt 的 stamp 判定增量重编.
+    # 拆分的依据: 三目录合并为一条时压缩后 5.08GiB(dl 1.13GiB, staging_dir 0.34GiB, build_dir 3.61GiB),
+    # 两条即超过 10GB 配额, 平台只能保留一条; 拆分后 dl 一条与最近两轮 staging_dir/build_dir
+    # 合计约 9GiB, 配额调大时可自动保留更多轮次.
+    # 新前缀 openwrt-cache-v2- 与旧的三目录合并条目(openwrt-build-mtime-v2-)隔离, 避免新步骤命中
+    # 旧条目后重复解压; 旧条目不再被访问, 由平台在 7 天后自动删除.
     # 恢复与保存拆成两步: actions/cache 的自动保存发生在任务结束阶段, 任务被判定为失败后,
     # 结束阶段的后置步骤按 post-if 的 success() 条件跳过, 于是编译成功而后续步骤失败时构建目录不会被保存.
     # 显式保存的条件取编译成功, 使发布流程失败不影响缓存; 编译失败的轮次不保存, 避免未完成的
     # stamp 与编译未完成的目标文件影响下一轮的增量判断.
-    - name: Restore build cache
-      id: cache
+    - name: Restore dl cache
+      id: cache_dl
       uses: actions/cache/restore@v4
       with:
-        path: |
-          openwrt/dl
-          openwrt/staging_dir
-          openwrt/build_dir
-        key: openwrt-build-mtime-v2-${{ env.SOURCE_SHORT }}
+        path: openwrt/dl
+        key: openwrt-cache-v2-dl-${{ env.DL_FINGERPRINT }}
         restore-keys: |
-          openwrt-build-mtime-v2-
-          openwrt-build-mtime-
-          openwrt-build-
+          openwrt-cache-v2-dl-
+
+    - name: Restore staging cache
+      id: cache_staging
+      uses: actions/cache/restore@v4
+      with:
+        path: openwrt/staging_dir
+        key: openwrt-cache-v2-staging-${{ env.SOURCE_SHORT }}
+        restore-keys: |
+          openwrt-cache-v2-staging-
+
+    - name: Restore build dir cache
+      id: cache_build
+      uses: actions/cache/restore@v4
+      with:
+        path: openwrt/build_dir
+        key: openwrt-cache-v2-build-${{ env.SOURCE_SHORT }}
+        restore-keys: |
+          openwrt-cache-v2-build-
 
     - name: Record disk space
       run: df -hT
@@ -401,20 +424,35 @@ jobs:
       if: (!cancelled())
       run: df -hT
 
-    # 编译成功后立即保存缓存, 不等到发布流程结束: 缓存保存的数据量大, 若排在多个上传步骤之后,
-    # 任一上传失败都会使本次构建目录无法保存. 精确命中已有缓存时不重复保存, 减少上传时间.
+    # 编译成功后立即保存三条缓存, 不等到发布流程结束: 缓存保存的数据量大, 若排在多个上传步骤之后,
+    # 任一上传失败都会使本次构建目录无法保存. 每条按自己的精确命中状态决定是否保存, 避免重复上传.
     # 同一 key 已存在或由并发运行抢先保存时, actions/cache 返回失败, 因此容错, 避免缓存保存阻塞后续步骤.
-    - name: Save build cache
-      id: cache_save
-      if: steps.compile.outputs.status == 'success' && steps.cache.outputs.cache-hit != 'true' && !cancelled()
+    - name: Save dl cache
+      id: cache_dl_save
+      if: steps.compile.outputs.status == 'success' && steps.cache_dl.outputs.cache-hit != 'true' && !cancelled()
       continue-on-error: true
       uses: actions/cache/save@v4
       with:
-        path: |
-          openwrt/dl
-          openwrt/staging_dir
-          openwrt/build_dir
-        key: openwrt-build-mtime-v2-${{ env.SOURCE_SHORT }}
+        path: openwrt/dl
+        key: openwrt-cache-v2-dl-${{ env.DL_FINGERPRINT }}
+
+    - name: Save staging cache
+      id: cache_staging_save
+      if: steps.compile.outputs.status == 'success' && steps.cache_staging.outputs.cache-hit != 'true' && !cancelled()
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: openwrt/staging_dir
+        key: openwrt-cache-v2-staging-${{ env.SOURCE_SHORT }}
+
+    - name: Save build dir cache
+      id: cache_build_save
+      if: steps.compile.outputs.status == 'success' && steps.cache_build.outputs.cache-hit != 'true' && !cancelled()
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: openwrt/build_dir
+        key: openwrt-cache-v2-build-${{ env.SOURCE_SHORT }}
 
     - name: Extract build errors
       if: failure()
@@ -1149,7 +1187,7 @@ jobs:
       if: steps.organize.outputs.status == 'success' && !cancelled()
       continue-on-error: true
       env:
-        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        CACHE_HIT: build=${{ steps.cache_build.outputs.cache-hit }};staging=${{ steps.cache_staging.outputs.cache-hit }};dl=${{ steps.cache_dl.outputs.cache-hit }}
       run: |
         if [ -f "$FIRMWARE/version.txt" ]; then cp "$FIRMWARE/version.txt" /workdir/version.txt; fi
         python3 "$GITHUB_WORKSPACE/scripts/build-summary.py" \
