@@ -48,7 +48,6 @@ env:
   CONFIG_FILE: configs/tl-7dr7230-v2.config
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
-  UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
   UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
@@ -75,14 +74,14 @@ jobs:
 
     steps:
     - name: Checkout
-      uses: actions/checkout@main
+      uses: actions/checkout@v7
 
     - name: Initialization environment
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
-        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-        sudo docker image prune --all --force
+        # ubuntu-24.04 托管 runner 的根分区容量足以容纳 OpenWrt 构建与快照分卷，
+        # 不删除预装目录、不清理 docker 镜像；这两项清理动作与构建无关且耗时。
         sudo -E apt-get -qq update
         sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
           bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
@@ -278,7 +277,7 @@ jobs:
     # stamp 与编译未完成的目标文件影响下一轮的增量判断.
     - name: Restore dl cache
       id: cache_dl
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6.1.0
       with:
         path: openwrt/dl
         key: openwrt-cache-v2-dl-${{ env.DL_FINGERPRINT }}
@@ -287,7 +286,7 @@ jobs:
 
     - name: Restore staging cache
       id: cache_staging
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6.1.0
       with:
         path: openwrt/staging_dir
         key: openwrt-cache-v2-staging-${{ env.SOURCE_SHORT }}
@@ -296,7 +295,7 @@ jobs:
 
     - name: Restore build dir cache
       id: cache_build
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6.1.0
       with:
         path: openwrt/build_dir
         key: openwrt-cache-v2-build-${{ env.SOURCE_SHORT }}
@@ -418,7 +417,6 @@ jobs:
         echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
-        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
     - name: Check space usage
       if: (!cancelled())
@@ -431,7 +429,7 @@ jobs:
       id: cache_dl_save
       if: steps.compile.outputs.status == 'success' && steps.cache_dl.outputs.cache-hit != 'true' && !cancelled()
       continue-on-error: true
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6.1.0
       with:
         path: openwrt/dl
         key: openwrt-cache-v2-dl-${{ env.DL_FINGERPRINT }}
@@ -440,7 +438,7 @@ jobs:
       id: cache_staging_save
       if: steps.compile.outputs.status == 'success' && steps.cache_staging.outputs.cache-hit != 'true' && !cancelled()
       continue-on-error: true
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6.1.0
       with:
         path: openwrt/staging_dir
         key: openwrt-cache-v2-staging-${{ env.SOURCE_SHORT }}
@@ -449,7 +447,7 @@ jobs:
       id: cache_build_save
       if: steps.compile.outputs.status == 'success' && steps.cache_build.outputs.cache-hit != 'true' && !cancelled()
       continue-on-error: true
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6.1.0
       with:
         path: openwrt/build_dir
         key: openwrt-cache-v2-build-${{ env.SOURCE_SHORT }}
@@ -758,7 +756,7 @@ jobs:
         wc -l "$INFO"
 
     - name: Upload build logs
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v7
       if: (!cancelled())
       continue-on-error: true
       with:
@@ -778,15 +776,8 @@ jobs:
           openwrt/logs
         retention-days: 90
 
-    - name: Upload bin directory
-      uses: actions/upload-artifact@main
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
-      with:
-        name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-        path: openwrt/bin
-
     - name: Upload package artifacts
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v7
       if: steps.compile.outputs.status == 'success' && !cancelled()
       continue-on-error: true
       with:
@@ -1216,17 +1207,21 @@ jobs:
           done
         fi
 
+    # 固件目录 artifact 只作固件与证据文本的备份; 构建目录快照分卷只在 Release 保存,
+    # 从 artifact 排除, 避免每轮重复上传约 4GB 分卷.
     - name: Upload firmware directory
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v7
       if: steps.organize.outputs.status == 'success' && !cancelled()
       with:
         name: firmware-${{ env.BUILD_VERSION_FINAL }}${{ env.DEVICE_NAME }}
-        path: ${{ env.FIRMWARE }}
+        path: |
+          ${{ env.FIRMWARE }}
+          !${{ env.FIRMWARE }}/build-dir.tar.zst.part*
 
-    # 发布顺序: 先创建或复用草稿 Release, 逐个上传资产并核对远端大小, 全部完成后才发布.
-    # 旧实现把固件目录整批交给 action-gh-release 并发上传, 三个 1.5GB 快照分卷同时上传时
-    # GitHub 返回 502, Release 停在草稿且缺卷; 改为 gh CLI 串行上传并加失败重试,
-    # 任一资产失败时 Release 保持草稿, 重跑可从草稿继续覆盖上传.
+    # 发布顺序: 先创建或复用草稿 Release, 逐个上传资产, 全部上传完成后一次核对远端大小,
+    # 全部一致才发布. 旧实现把固件目录整批交给 action-gh-release 并发上传, 三个 1.5GB
+    # 快照分卷同时上传时 GitHub 返回 502, Release 停在草稿且缺卷; 改为 gh CLI 串行上传
+    # 并加失败重试, 上传失败时 Release 保持草稿, 重跑可从草稿继续覆盖上传.
     - name: Upload firmware to release
       if: steps.organize.outputs.status == 'success' && steps.notes.outputs.status == 'success' && !cancelled()
       env:
@@ -1257,18 +1252,32 @@ jobs:
             attempt=$((attempt + 1))
             echo "上传 $name 第 $attempt 次, $size 字节"
             if timeout 1800 gh release upload "$RELEASE_TAG" "$file" --clobber; then
-              remote_size=$(gh release view "$RELEASE_TAG" --json assets \
-                --jq "[.assets[] | select(.name == \"$name\")][0].size" 2>/dev/null || true)
-              if [ "$remote_size" = "$size" ]; then
-                echo "上传成功并已核对大小: $name ($remote_size 字节)"
-                return 0
-              fi
-              echo "上传后远端大小不符: $name 远端 ${remote_size:-缺失}, 本地 $size" >&2
+              echo "上传命令成功: $name ($size 字节)"
+              return 0
             fi
             if [ "$attempt" -lt 3 ]; then sleep $((attempt * 30)); fi
           done
           echo "资产上传失败: $name" >&2
           return 1
+        }
+
+        verify_asset_sizes() {
+          gh release view "$RELEASE_TAG" --json assets \
+            --jq '.assets[] | "\(.name)\t\(.size)"' > /workdir/release-assets-sizes.txt
+          bad=0
+          : > /workdir/release-size-mismatch.txt
+          for file in "$FIRMWARE"/*; do
+            [ -f "$file" ] || continue
+            name="${file##*/}"
+            size=$(stat -c %s "$file")
+            remote_size=$(awk -F '\t' -v n="$name" '$1 == n {print $2; exit}' /workdir/release-assets-sizes.txt)
+            if [ "$remote_size" != "$size" ]; then
+              echo "$name" >> /workdir/release-size-mismatch.txt
+              echo "远端大小不符: $name 远端 ${remote_size:-缺失}, 本地 $size" >&2
+              bad=1
+            fi
+          done
+          return "$bad"
         }
 
         # 先传小文件, 再逐个传构建目录快照分卷; 全程串行, 避免大文件并发上传触发 502.
@@ -1291,6 +1300,19 @@ jobs:
           echo "固件目录没有可上传文件: $FIRMWARE" >&2
           exit 1
         fi
+
+        # 全部上传后一次读取远端资产清单核对每个文件大小; 有差异时只重传差异文件再核对一次.
+        if ! verify_asset_sizes; then
+          echo "发现远端大小不符的资产, 对差异文件重试上传:" >&2
+          while IFS= read -r name; do
+            upload_with_retry "$FIRMWARE/$name"
+          done < /workdir/release-size-mismatch.txt
+          if ! verify_asset_sizes; then
+            echo "资产大小核对失败, Release 保持草稿" >&2
+            exit 1
+          fi
+        fi
+        echo "全部资产上传成功并已核对大小: $(wc -l < /workdir/release-assets-sizes.txt) 项"
 
         # 全部资产上传并核对成功后, 才把草稿 Release 转为已发布.
         gh release edit "$RELEASE_TAG" --draft=false --title "$RELEASE_TAG" --notes-file "$RELEASE_NOTES" --latest
